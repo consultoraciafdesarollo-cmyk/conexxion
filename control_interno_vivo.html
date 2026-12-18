@@ -34,6 +34,7 @@ table{border-collapse:collapse;width:100%;min-width:520px}
 th,td{padding:8px 10px;text-align:left;border-bottom:1px solid var(--line-2)}
 th{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--ink-3)}
 .r{text-align:right}
+.neg{color:var(--red)}
 .pill{display:inline-block;padding:2px 9px;border-radius:99px;font-size:12px;font-weight:600}
 .pill.ok{background:var(--green);color:var(--card)}
 .pill.ko{background:var(--red-soft);color:var(--red)}
@@ -58,21 +59,19 @@ h2{font-size:15px;margin:16px 0 8px;color:var(--ink)}
 <script>
 const CFG={
   pagos:{id:'1_s6ST4KHm-LbIjd5gmVkx7FoQ-MUqqARXReJztE2qyY',hoja:'pagos_para_importar'},
-  ingresos:{id:'1CSwovKJhr185RbV_gY1eOls9O6Y49obLXZkUaowA124',hoja:'ingresos_para_importar'},
-  propuestas:{id:'1jFlFSP0coZcWqe8oQ5LzmR6BQFKRB63ahGpLwi6oMyU',hoja:'propuestas_para_importar'}
+  saldos:{id:'1F_JoPbA-adYI9GESzTDnpi3SYTabO36UuCMRkNvj-Ec',hoja:'saldos bancarios'}
 };
 const SRV='Google Drive', TOOL='download_file_content', REFRESH=60000;
 // Fuera de Claude se lee directo de Google: las planillas deben estar compartidas con enlace.
 const csvUrl=k=>`https://docs.google.com/spreadsheets/d/${CFG[k].id}/gviz/tq?tqx=out:csv&headers=1&_=${Date.now()}`;
-const TABS={pagos:'Pagos mensuales',ingresos:'Ingresos por socia',propuestas:'Propuestas vigentes'};
-const SOCIAS=['María José','Lorena'];
+const TABS={pagos:'Pagos mensuales',saldos:'Saldos Bancarios'};
 const MES=['enero','febrero','marzo','abril','mayo','junio','julio','agosto','septiembre','octubre','noviembre','diciembre'];
 
 const $=s=>document.querySelector(s);
 const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const money=n=>new Intl.NumberFormat('es-AR',{style:'currency',currency:'ARS',maximumFractionDigits:2}).format(+n||0);
+const usd=n=>new Intl.NumberFormat('es-AR',{style:'currency',currency:'USD',maximumFractionDigits:2}).format(+n||0);
 const nowYM=()=>{const d=new Date();return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')};
-const addM=(ym,n)=>{const[y,m]=ym.split('-').map(Number);const d=new Date(y,m-1+n,1);return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')};
 const fmtM=ym=>{if(!/^\d{4}-\d{2}$/.test(ym||''))return ym||'—';const[y,m]=ym.split('-');return MES[+m-1]+' '+y};
 const hora=ms=>new Date(ms).toLocaleTimeString('es-AR',{hour:'2-digit',minute:'2-digit'});
 const norm=s=>String(s??'').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g,'').replace(/[^a-z0-9]/g,'');
@@ -80,7 +79,8 @@ const uniq=a=>[...new Set(a.filter(Boolean))];
 const sum=(a,k)=>a.reduce((s,r)=>s+(+r[k]||0),0);
 const card=(l,v)=>`<div class="card"><small>${l}</small><b>${v}</b></div>`;
 const isPagado=r=>norm(r.estado).startsWith('sepag');
-const socia=raw=>{const s=norm(raw);return s.startsWith('lor')?'Lorena':s.startsWith('mar')?'María José':String(raw||'').trim()};
+// La planilla de saldos no tiene columna de moneda: se deduce del nombre de la cuenta
+const esUSD=b=>{const n=norm(b);return n.includes('dolar')||n.includes('usd')||/u\$s|us\$/i.test(b)};
 
 // Fecha a yyyy-mm desde "2026-11-01", "01/11/2026" o "11/2026"
 function ymOf(v){
@@ -150,19 +150,16 @@ function parseSheet(key,payload){
   if(key==='pagos'){
     return objs.filter(o=>o.concepto).map(o=>({mes:ymOf(o.mes),concepto:o.concepto,monto:num(o.monto),estado:o.estado}));
   }
-  if(key==='ingresos'){
-    return objs.filter(o=>o.fecha||o.monto).map(o=>({fecha:o.fecha,mes:ymOf(o.fecha),socia:socia(o.socia),concepto:o.concepto,monto:num(o.monto)}));
-  }
-  return objs.filter(o=>o.cliente).map(o=>({cliente:o.cliente,propuesta:o.propuesta,duracion:num(o.duracion),inicio:ymOf(o.inicio)}));
+  return objs.filter(o=>o.banco).map(o=>({banco:o.banco,saldo:num(o.saldo),moneda:esUSD(o.banco)?'USD':'ARS'}));
 }
 
 // ---------- Estado ----------
 let MCP=null;
 const S={
-  tab:'pagos',mesP:null,mesI:'todos',socia:'todas',
-  data:{pagos:null,ingresos:null,propuestas:null},
-  st:{pagos:'loading',ingresos:'loading',propuestas:'loading'},
-  at:{pagos:null,ingresos:null,propuestas:null}
+  tab:'pagos',mesP:null,
+  data:{pagos:null,saldos:null},
+  st:{pagos:'loading',saldos:'loading'},
+  at:{pagos:null,saldos:null}
 };
 const inputFor=k=>({fileId:CFG[k].id,exportMimeType:'text/csv'});
 
@@ -207,7 +204,7 @@ async function readWeb(key){
 }
 const readAllWeb=()=>Promise.all(Object.keys(CFG).map(readWeb)).then(render);
 
-// Lectura forzada de las tres planillas, sin caché, para verificar cambios recién subidos
+// Lectura forzada de las planillas, sin caché, para verificar cambios recién subidos
 let BUSY=false;
 function refreshAll(){
   if((!MCP&&!WEB)||BUSY)return;
@@ -261,46 +258,17 @@ function renderPagos(){
     </table>${sel.length?'':'<div class="empty" style="margin:0;border:0">No hay pagos cargados para este mes.</div>'}</div>`;
 }
 
-function renderIngresos(){
-  const rows=S.data.ingresos;
-  if(!rows)return stateBlock('ingresos');
-  const months=uniq(rows.map(r=>r.mes)).sort();
-  const filt=rows.filter(r=>(S.mesI==='todos'||r.mes===S.mesI)&&(S.socia==='todas'||r.socia===S.socia));
-  const cards=SOCIAS.map(s=>card(s,money(sum(filt.filter(r=>r.socia===s),'monto')))).join('')+card('Total',money(sum(filt,'monto')));
-  const tm=months.map(m=>{
-    const a=rows.filter(r=>r.mes===m);
-    return `<tr><td>${fmtM(m)}</td>${SOCIAS.map(s=>`<td class="r">${money(sum(a.filter(r=>r.socia===s),'monto'))}</td>`).join('')}<td class="r"><b>${money(sum(a,'monto'))}</b></td></tr>`;
-  }).join('');
-  return banner('ingresos')+
-    `<div class="cards">${cards}</div>
-    <div class="bar">
-      <label>Mes <select data-f="mesI"><option value="todos"${S.mesI==='todos'?' selected':''}>Todos los meses</option>${[...months].reverse().map(m=>`<option value="${m}"${m===S.mesI?' selected':''}>${fmtM(m)}</option>`).join('')}</select></label>
-      <label>Socia <select data-f="socia"><option value="todas"${S.socia==='todas'?' selected':''}>Ambas socias</option>${SOCIAS.map(s=>`<option value="${s}"${s===S.socia?' selected':''}>${s}</option>`).join('')}</select></label>
-    </div>
+function renderSaldos(){
+  const rows=S.data.saldos;
+  if(!rows)return stateBlock('saldos');
+  const ars=rows.filter(r=>r.moneda==='ARS'),dol=rows.filter(r=>r.moneda==='USD');
+  const fmt=r=>r.moneda==='USD'?usd(r.saldo):money(r.saldo);
+  return banner('saldos')+
+    `<div class="cards">${card('Total en pesos',money(sum(ars,'saldo')))}${card('Total en dólares',usd(sum(dol,'saldo')))}${card('Cuentas',rows.length)}</div>
     <div class="w"><table>
-      <tr><th>Fecha</th><th>Socia</th><th>Concepto</th><th class="r">Monto</th></tr>
-      ${filt.map(r=>`<tr><td>${esc(r.fecha)}</td><td>${esc(r.socia)}</td><td>${esc(r.concepto)}</td><td class="r">${money(r.monto)}</td></tr>`).join('')}
-    </table>${filt.length?'':'<div class="empty" style="margin:0;border:0">Sin ingresos para este filtro.</div>'}</div>
-    <h2>Totales por mes</h2>
-    <div class="w"><table>
-      <tr><th>Mes</th>${SOCIAS.map(s=>`<th class="r">${s}</th>`).join('')}<th class="r">Total</th></tr>
-      ${tm}
-    </table></div>`;
-}
-
-function renderPropuestas(){
-  const rows=S.data.propuestas;
-  if(!rows)return stateBlock('propuestas');
-  const cur=nowYM();
-  const act=rows.filter(r=>r.duracion>0&&r.inicio).map(r=>({...r,fin:addM(r.inicio,Math.round(r.duracion)-1)}));
-  const vig=act.filter(r=>r.fin>=cur).length;
-  return banner('propuestas')+
-    `<div class="cards">${card('Propuestas',act.length)}${card('Vigentes',vig)}${card('Finalizadas',act.length-vig)}</div>
-    <div class="w"><table>
-      <tr><th>Cliente</th><th>Propuesta</th><th class="r">Duración</th><th>Inicio</th><th>Fin</th><th>Estado</th></tr>
-      ${act.map(r=>`<tr><td>${esc(r.cliente)}</td><td>${esc(r.propuesta)}</td><td class="r">${Math.round(r.duracion)} meses</td><td>${fmtM(r.inicio)}</td><td>${fmtM(r.fin)}</td><td><span class="pill ${r.fin>=cur?'ok':'neu'}">${r.fin>=cur?'Vigente':'Finalizada'}</span></td></tr>`).join('')}
-    </table>${act.length?'':'<div class="empty" style="margin:0;border:0">No hay propuestas cargadas.</div>'}</div>
-    <div class="hint">La duración de las propuestas es estimativa: al finalizar el período pactado se hace un análisis y se decide en conjunto si se continúa o no con el servicio.</div>`;
+      <tr><th>Cuenta</th><th>Moneda</th><th class="r">Saldo</th></tr>
+      ${rows.map(r=>`<tr><td>${esc(r.banco)}</td><td>${r.moneda==='USD'?'Dólares':'Pesos'}</td><td class="r${r.saldo<0?' neg':''}">${fmt(r)}</td></tr>`).join('')}
+    </table>${rows.length?'':'<div class="empty" style="margin:0;border:0">No hay saldos cargados en la planilla.</div>'}</div>`;
 }
 
 function updateMeta(){
@@ -312,7 +280,7 @@ function updateMeta(){
 
 function render(){
   $('#tabs').innerHTML=Object.keys(TABS).map(k=>`<button class="tab${S.tab===k?' on':''}" data-tab="${k}">${TABS[k]}</button>`).join('');
-  const fn={pagos:renderPagos,ingresos:renderIngresos,propuestas:renderPropuestas}[S.tab];
+  const fn={pagos:renderPagos,saldos:renderSaldos}[S.tab];
   $('#app').innerHTML=fn();
   updateMeta();
 }
@@ -328,8 +296,6 @@ document.addEventListener('change',e=>{
   const f=e.target.dataset&&e.target.dataset.f;
   if(!f)return;
   if(f==='mesP')S.mesP=e.target.value;
-  if(f==='mesI')S.mesI=e.target.value;
-  if(f==='socia')S.socia=e.target.value;
   render();
 });
 
