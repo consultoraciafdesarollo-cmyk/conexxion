@@ -34,7 +34,12 @@ table{border-collapse:collapse;width:100%;min-width:520px}
 th,td{padding:8px 10px;text-align:left;border-bottom:1px solid var(--line-2)}
 th{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--ink-3)}
 .r{text-align:right}
+td.r,.nw{white-space:nowrap}
 .neg{color:var(--red)}
+.tag{display:block;color:var(--ink-3);font-size:12px}
+tr[data-act]{cursor:pointer}
+tr[data-act]:hover td,tr.sel td{background:var(--line-2)}
+tr[data-act]:focus-visible{outline:2px solid var(--brand-2);outline-offset:-2px}
 .pill{display:inline-block;padding:2px 9px;border-radius:99px;font-size:12px;font-weight:600}
 .pill.ok{background:var(--green);color:var(--card)}
 .pill.ko{background:var(--red-soft);color:var(--red)}
@@ -59,12 +64,17 @@ h2{font-size:15px;margin:16px 0 8px;color:var(--ink)}
 <script>
 const CFG={
   pagos:{id:'1_s6ST4KHm-LbIjd5gmVkx7FoQ-MUqqARXReJztE2qyY',hoja:'pagos_para_importar'},
-  saldos:{id:'1F_JoPbA-adYI9GESzTDnpi3SYTabO36UuCMRkNvj-Ec',hoja:'saldos bancarios'}
+  saldos:{id:'1F_JoPbA-adYI9GESzTDnpi3SYTabO36UuCMRkNvj-Ec',hoja:'saldos bancarios'},
+  // soloWeb: el conector de Drive exporta solo la primera hoja, así que esta se lee únicamente fuera de Claude
+  clientes:{id:'1BvRB7ymqMB5Uv-iiUagp19iIsAVrqVHNZWJW3aJ-l0Q',gid:'822104409',hoja:'saldos de clientes',soloWeb:true},
+  facturas:{id:'1BvRB7ymqMB5Uv-iiUagp19iIsAVrqVHNZWJW3aJ-l0Q',gid:'0',hoja:'facturas pendientes'}
 };
 const SRV='Google Drive', TOOL='download_file_content', REFRESH=60000;
 // Fuera de Claude se lee directo de Google: las planillas deben estar compartidas con enlace.
-const csvUrl=k=>`https://docs.google.com/spreadsheets/d/${CFG[k].id}/gviz/tq?tqx=out:csv&headers=1&_=${Date.now()}`;
-const TABS={pagos:'Pagos mensuales',saldos:'Saldos Bancarios'};
+// Se usa la exportación CSV y no gviz: gviz deja vacías las celdas cuyo tipo no coincide con el resto de la columna.
+const csvUrl=k=>`https://docs.google.com/spreadsheets/d/${CFG[k].id}/export?format=csv${CFG[k].gid!=null?'&gid='+CFG[k].gid:''}&_=${Date.now()}`;
+const mcpKeys=()=>Object.keys(CFG).filter(k=>!CFG[k].soloWeb);
+const TABS={pagos:'Pagos mensuales',saldos:'Saldos Bancarios',clientes:'Saldos Clientes'};
 const MES=['enero','febrero','marzo','abril','mayo','junio','julio','agosto','septiembre','octubre','noviembre','diciembre'];
 
 const $=s=>document.querySelector(s);
@@ -81,6 +91,21 @@ const card=(l,v)=>`<div class="card"><small>${l}</small><b>${v}</b></div>`;
 const isPagado=r=>norm(r.estado).startsWith('sepag');
 // La planilla de saldos no tiene columna de moneda: se deduce del nombre de la cuenta
 const esUSD=b=>{const n=norm(b);return n.includes('dolar')||n.includes('usd')||/u\$s|us\$/i.test(b)};
+const plata=(n,mon)=>mon==='USD'?usd(n):money(n);
+const cuit=s=>String(s??'').replace(/\b(\d{2})(\d{8})(\d)\b/,'$1-$2-$3');
+
+// Fecha desde "02/11/2026 15:09", "02/12/2026" o "2026-12-02"; null si no se entiende
+function fechaDMY(v){
+  v=String(v??'').trim();
+  let m=v.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})/);if(m)return new Date(+m[3],+m[2]-1,+m[1]);
+  m=v.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);if(m)return new Date(+m[1],+m[2]-1,+m[3]);
+  return null;
+}
+const fmtF=d=>d?String(d.getDate()).padStart(2,'0')+'/'+String(d.getMonth()+1).padStart(2,'0')+'/'+d.getFullYear():'—';
+const hoy0=()=>{const d=new Date();return new Date(d.getFullYear(),d.getMonth(),d.getDate())};
+// Días hasta el vencimiento: negativo si ya venció
+const diasA=d=>d?Math.round((d-hoy0())/86400000):null;
+const vencida=f=>f.vence!=null&&diasA(f.vence)<0;
 
 // Fecha a yyyy-mm desde "2026-11-01", "01/11/2026" o "11/2026"
 function ymOf(v){
@@ -150,16 +175,36 @@ function parseSheet(key,payload){
   if(key==='pagos'){
     return objs.filter(o=>o.concepto).map(o=>({mes:ymOf(o.mes),concepto:o.concepto,monto:num(o.monto),estado:o.estado}));
   }
-  return objs.filter(o=>o.banco).map(o=>({banco:o.banco,saldo:num(o.saldo),moneda:esUSD(o.banco)?'USD':'ARS'}));
+  if(key==='saldos'){
+    return objs.filter(o=>o.banco).map(o=>({banco:o.banco,saldo:num(o.saldo),moneda:esUSD(o.banco)?'USD':'ARS'}));
+  }
+  if(key==='clientes'){
+    return objs.filter(o=>o.razonsocial).map(o=>({razon:o.razonsocial,tags:o.tags,doc:[o.tipodocumento,o.nrodocumento].filter(Boolean).join(' '),
+      iva:o.condicioniva,saldo:num(o.saldo),moneda:esUSD(o.moneda)?'USD':'ARS'}));
+  }
+  return objs.filter(o=>o.razonsocial||o.nrofactura).map(o=>({emision:fechaDMY(o.fecha),vence:fechaDMY(o.fechavencimiento),razon:o.razonsocial,
+    doc:o.nrodocumento,iva:o.condicioniva,nro:o.nrofactura,moneda:esUSD(o.moneda)?'USD':'ARS',
+    neto:num(o.importe),ivaImp:num(o.iva),total:num(o.importetotal),saldo:num(o.saldo)}));
+}
+
+// Dentro de Claude no se puede leer la hoja SALDOS CLIENTES: el saldo por cliente sale de sumar sus facturas
+function clientesDeFacturas(fac){
+  const m=new Map();
+  fac.forEach(f=>{
+    const k=norm(f.razon)+'|'+f.moneda;
+    if(!m.has(k))m.set(k,{razon:f.razon,tags:'',doc:f.doc,iva:f.iva,saldo:0,moneda:f.moneda});
+    m.get(k).saldo+=f.saldo;
+  });
+  return [...m.values()];
 }
 
 // ---------- Estado ----------
 let MCP=null;
 const S={
-  tab:'pagos',mesP:null,
-  data:{pagos:null,saldos:null},
-  st:{pagos:'loading',saldos:'loading'},
-  at:{pagos:null,saldos:null}
+  tab:'pagos',mesP:null,cliF:'todos',estF:'todas',
+  data:{pagos:null,saldos:null,clientes:null,facturas:null},
+  st:{pagos:'loading',saldos:'loading',clientes:'loading',facturas:'loading'},
+  at:{pagos:null,saldos:null,clientes:null,facturas:null}
 };
 const inputFor=k=>({fileId:CFG[k].id,exportMimeType:'text/csv'});
 
@@ -211,7 +256,7 @@ function refreshAll(){
   BUSY=true;
   $('#refresh').disabled=true;
   updateMeta();
-  Promise.all(Object.keys(CFG).map(k=>WEB?readWeb(k):
+  Promise.all((WEB?Object.keys(CFG):mcpKeys()).map(k=>WEB?readWeb(k):
     MCP.callTool(SRV,TOOL,inputFor(k),{cache:{refresh:true}})
       .then(res=>onEvent(k,{type:'data',result:res}))
       .catch(err=>onEvent(k,{type:'error',error:err}))
@@ -271,6 +316,68 @@ function renderSaldos(){
     </table>${rows.length?'':'<div class="empty" style="margin:0;border:0">No hay saldos cargados en la planilla.</div>'}</div>`;
 }
 
+function renderClientes(){
+  const fac=S.data.facturas;
+  const cli=S.data.clientes||(!WEB&&fac?clientesDeFacturas(fac):null);
+  if(!cli)return stateBlock(WEB?'clientes':'facturas');
+  const ars=r=>r.moneda==='ARS',dol=r=>r.moneda==='USD';
+  const porCli=new Map();
+  (fac||[]).forEach(f=>{const k=norm(f.razon);if(!porCli.has(k))porCli.set(k,[]);porCli.get(k).push(f)});
+  const facDe=c=>porCli.get(norm(c.razon))||[];
+
+  const cards=card('Saldo a cobrar',money(sum(cli.filter(ars),'saldo')))
+    +card('Vencido',fac?money(sum(fac.filter(f=>ars(f)&&vencida(f)),'saldo')):'—')
+    +card('Por vencer',fac?money(sum(fac.filter(f=>ars(f)&&!vencida(f)),'saldo')):'—')
+    +card('Clientes / facturas',cli.length+' / '+(fac?fac.length:'—'))
+    +(cli.some(dol)||(fac||[]).some(dol)?card('Saldo en dólares',usd(sum(cli.filter(dol),'saldo'))):'');
+
+  const filasCli=[...cli].sort((a,b)=>b.saldo-a.saldo).map(c=>{
+    const fs=facDe(c),v=sum(fs.filter(vencida),'saldo');
+    return `<tr data-act="cliente" data-cli="${esc(c.razon)}" tabindex="0" title="Ver sus facturas"${S.cliF===c.razon?' class="sel"':''}>
+      <td>${esc(c.razon)}${c.tags?`<span class="tag">${esc(c.tags)}</span>`:''}</td><td class="nw">${esc(cuit(c.doc))}</td><td>${esc(c.iva)}</td>
+      <td class="r">${fac?fs.length:'—'}</td><td class="r${v>0?' neg':''}">${fac?plata(v,c.moneda):'—'}</td><td class="r"><b>${plata(c.saldo,c.moneda)}</b></td></tr>`;
+  }).join('');
+
+  let detalle;
+  if(!fac)detalle=stateBlock('facturas');
+  else{
+    const nombres=uniq([...cli.map(c=>c.razon),...fac.map(f=>f.razon)]).sort((a,b)=>a.localeCompare(b,'es'));
+    if(S.cliF!=='todos'&&!nombres.includes(S.cliF))S.cliF='todos';
+    const sel=fac.filter(f=>(S.cliF==='todos'||norm(f.razon)===norm(S.cliF))&&(S.estF==='todas'||(S.estF==='vencidas')===vencida(f)))
+      .sort((a,b)=>(a.vence?a.vence.getTime():Infinity)-(b.vence?b.vence.getTime():Infinity));
+    const estado=f=>{
+      const d=diasA(f.vence);
+      if(d==null)return '<span class="pill neu">Sin vencimiento</span>';
+      if(d<0)return `<span class="pill ko">Vencida hace ${-d} día${d===-1?'':'s'}</span>`;
+      return `<span class="pill neu">${d===0?'Vence hoy':'Vence en '+d+' día'+(d===1?'':'s')}</span>`;
+    };
+    detalle=`<div class="bar">
+      <label>Cliente <select data-f="cliF"><option value="todos"${S.cliF==='todos'?' selected':''}>Todos los clientes</option>${nombres.map(n=>`<option value="${esc(n)}"${n===S.cliF?' selected':''}>${esc(n)}</option>`).join('')}</select></label>
+      <label>Estado <select data-f="estF">${[['todas','Todas'],['vencidas','Vencidas'],['porvencer','Por vencer']].map(([v,l])=>`<option value="${v}"${v===S.estF?' selected':''}>${l}</option>`).join('')}</select></label>
+    </div>
+    <div class="w"><table>
+      <tr><th>Vencimiento</th><th>Cliente y comprobante</th><th class="r">Neto</th><th class="r">IVA</th><th class="r">Total</th><th class="r">Saldo</th><th>Estado</th></tr>
+      ${sel.map(f=>`<tr><td class="nw">${fmtF(f.vence)}<span class="tag">emitida ${fmtF(f.emision)}</span></td><td>${esc(f.razon)}<span class="tag">${esc(f.nro)}</span></td>
+        <td class="r">${plata(f.neto,f.moneda)}</td><td class="r">${plata(f.ivaImp,f.moneda)}</td><td class="r">${plata(f.total,f.moneda)}</td><td class="r"><b>${plata(f.saldo,f.moneda)}</b></td><td class="nw">${estado(f)}</td></tr>`).join('')}
+      ${sel.length?`<tr><td colspan="5"><b>Total (${sel.length} factura${sel.length===1?'':'s'})</b></td><td class="r"><b>${money(sum(sel.filter(ars),'saldo'))}</b></td><td></td></tr>`:''}
+    </table>${sel.length?'':'<div class="empty" style="margin:0;border:0">No hay facturas para este filtro.</div>'}</div>`;
+  }
+
+  const stale=['clientes','facturas'].find(k=>S.st[k]==='stale');
+  const nota=(S.data.clientes?'El saldo por cliente sale de la hoja SALDOS CLIENTES y el detalle, de FACTURAS PENDIENTES.':'El saldo por cliente se calcula sumando sus facturas pendientes.')
+    +' Tocá un cliente para ver solo sus facturas.';
+  return (stale?banner(stale):'')+
+    `<div class="cards">${cards}</div>
+    <h2>Saldo por cliente</h2>
+    <div class="w"><table>
+      <tr><th>Razón social</th><th>Documento</th><th>Cond. IVA</th><th class="r">Facturas</th><th class="r">Vencido</th><th class="r">Saldo</th></tr>
+      ${filasCli}
+    </table>${cli.length?'':'<div class="empty" style="margin:0;border:0">No hay clientes con saldo.</div>'}</div>
+    <h2 id="fac">Facturas pendientes${S.cliF!=='todos'?' · '+esc(S.cliF):''}</h2>
+    ${detalle}
+    <div class="hint">${nota}</div>`;
+}
+
 function updateMeta(){
   const ats=Object.values(S.at).filter(Boolean);
   const last=ats.length?Math.max(...ats):null;
@@ -280,7 +387,7 @@ function updateMeta(){
 
 function render(){
   $('#tabs').innerHTML=Object.keys(TABS).map(k=>`<button class="tab${S.tab===k?' on':''}" data-tab="${k}">${TABS[k]}</button>`).join('');
-  const fn={pagos:renderPagos,saldos:renderSaldos}[S.tab];
+  const fn={pagos:renderPagos,saldos:renderSaldos,clientes:renderClientes}[S.tab];
   $('#app').innerHTML=fn();
   updateMeta();
 }
@@ -291,11 +398,25 @@ document.addEventListener('click',e=>{
   if(!t)return;
   if(t.dataset.tab){S.tab=t.dataset.tab;render()}
   else if(t.dataset.act==='permitir'){loadNow(t.dataset.key)}
+  else if(t.dataset.act==='cliente'){
+    const c=t.dataset.cli;
+    S.cliF=S.cliF===c?'todos':c;
+    render();
+    if(S.cliF!=='todos'){const h=document.getElementById('fac');if(h)h.scrollIntoView({behavior:'smooth',block:'start'})}
+  }
+});
+// Las filas de clientes también se eligen con Enter o espacio
+document.addEventListener('keydown',e=>{
+  if(e.key!=='Enter'&&e.key!==' ')return;
+  const t=e.target.closest&&e.target.closest('tr[data-act="cliente"]');
+  if(t){e.preventDefault();t.click()}
 });
 document.addEventListener('change',e=>{
   const f=e.target.dataset&&e.target.dataset.f;
   if(!f)return;
   if(f==='mesP')S.mesP=e.target.value;
+  if(f==='cliF')S.cliF=e.target.value;
+  if(f==='estF')S.estF=e.target.value;
   render();
 });
 
@@ -311,7 +432,7 @@ render();
     return;
   }
   MCP=mcp;
-  Object.keys(CFG).forEach(k=>{
+  mcpKeys().forEach(k=>{
     try{
       mcp.watchTool(SRV,TOOL,inputFor(k),ev=>onEvent(k,ev),{refetchInterval:REFRESH});
     }catch(e){S.st[k]='error'}
@@ -319,7 +440,7 @@ render();
   render();
   setTimeout(()=>{
     let ch=false;
-    Object.keys(CFG).forEach(k=>{if(S.st[k]==='loading'){S.st[k]='error';ch=true}});
+    mcpKeys().forEach(k=>{if(S.st[k]==='loading'){S.st[k]='error';ch=true}});
     if(ch)render();
   },20000);
 })();
